@@ -29,15 +29,52 @@ function materialDrops(level, rank, rarity, config) {
   return { chance, rolls, any: 1 - Math.pow(1 - effective, rolls) };
 }
 
+function enemyBudget(level, config) {
+  // レベル補正の二乗と階級係数を掛けてから四捨五入する。
+  const atLevel = config.budget.scale * (level / 100) ** config.budget.exponent;
+  return Object.fromEntries(Object.entries(config.rankFactors).map(([id, factor]) => [id, Math.round(atLevel * factor)]));
+}
+
+function towerLevel(depth, room, monster, white, config) {
+  const [low, high] = config.enemy.ranges[depth - 1];
+  const base = (low + high) / 2 * (1 + config.tower.perRoom * (room - 1));
+  return Math.max(1, Math.round(base * (monster ? config.tower.monsterScale : 1) * (white ? config.tower.whiteScale : 1)));
+}
+
+const rankLabels = { normal:'通常', veteran:'ベテラン', champion:'チャンピオン', boss:'ボス' };
+const budgetRows = (level, monster = false) => Object.entries(enemyBudget(level, rules.enemy))
+  .filter(([id]) => !monster || id === 'veteran' || id === 'champion')
+  .map(([id, points]) => [rankLabels[id] + 'の予算', format(points) + '点']);
+
 function build(list, config) {
   const totals = new Map();
-  for (const [id,value] of list) totals.set(id, (totals.get(id) ?? 0) + value);
+  const equipment = new Map();
+  const extra = new Map();
+  for (const [id,value,source] of list) {
+    totals.set(id, (totals.get(id) ?? 0) + value);
+    const bucket = source === 'extra' ? extra : equipment;
+    bucket.set(id, (bucket.get(id) ?? 0) + value);
+  }
   const cap = (id) => config.caps.stats[id] ?? Infinity;
-  const get = (id) => Math.min(cap(id), totals.get(id) ?? 0);
-  // 最大HP・移動速度の基礎式を試す。ゲーム内の属性刻みや種族固有処理は別に適用される。
-  const health = Math.min(config.caps.maxHealth, (config.baseHealth + get('health_flat')) * (1 + get('health_percent') / 100));
-  const movement = config.baseMovement * Math.min(1 + get('move_speed_percent') / 100, 1 + config.caps.moveSpeedPercent / 100);
-  return { totals, cap, get, health, movement };
+  const equipped = (id) => equipment.get(id) ?? 0;
+  const additional = (id) => extra.get(id) ?? 0;
+  const get = (id) => Math.min(cap(id), equipped(id)) + additional(id);
+  // 配布版の capHealthPart に合わせ、装備側の割合を先に調整してから別の発生元を加える。
+  let healthFlat = equipped('health_flat');
+  let healthPercent = equipped('health_percent');
+  if ((config.baseHealth + healthFlat) * (1 + healthPercent / 100) > config.caps.maxHealth) {
+    if (config.baseHealth + healthFlat >= config.caps.maxHealth) {
+      healthFlat = config.caps.maxHealth - config.baseHealth;
+      healthPercent = Math.min(healthPercent, 0);
+    } else {
+      healthPercent = (config.caps.maxHealth / (config.baseHealth + healthFlat) - 1) * 100;
+    }
+  }
+  const health = (config.baseHealth + healthFlat + additional('health_flat')) *
+    (1 + (healthPercent + additional('health_percent')) / 100);
+  const speed = Math.min(equipped('move_speed_percent'), config.caps.moveSpeedPercent) + additional('move_speed_percent');
+  const movement = config.baseMovement * (1 + speed / 100);
+  return { totals, cap, equipped, get, health, movement };
 }
 
 function show(form, rows) {
@@ -69,9 +106,18 @@ const rowsOf = {
     return [['抽選回数', format(result.rolls) + '回'], ['1回ごとの抽選率（設定式）', formatPercent(result.chance)],
       ['少なくとも1回当選する確率', formatPercent(result.any * 100)]];
   },
+  enemy(form) {
+    return budgetRows(form.elements.level.valueAsNumber);
+  },
+  tower(form) {
+    const monster = form.elements.roomType.value === 'monster';
+    const level = towerLevel(form.elements.depth.valueAsNumber, form.elements.room.valueAsNumber,
+      monster, form.elements.towerType.value === 'white', rules);
+    return [['敵Lv', format(level)], ...budgetRows(level, monster)];
+  },
   build(form) {
     const list = Array.from(form.querySelectorAll('.build-row'), (row) => [
-      row.querySelector('select').value, row.querySelector('input').valueAsNumber
+      row.querySelector('[name=stat]').value, row.querySelector('input').valueAsNumber, row.querySelector('[name=source]').value
     ]);
     const result = build(list, rules);
     return [['最大HP（基礎式）', format(result.health)], ['移動速度（基礎式）', format(result.movement)],
@@ -80,7 +126,7 @@ const rowsOf = {
         const render = unit === 'percent' ? formatPercent : format;
         const limit = result.cap(id);
         return [label, render(total) + (Number.isFinite(limit) ?
-          ' · 上限 ' + render(limit) + ' · 適用値 ' + render(result.get(id)) + ' · 超過 ' + render(Math.max(0,total-limit)) : '')];
+          ' · 装備側の上限 ' + render(limit) + ' · 適用値 ' + render(result.get(id)) + ' · 装備側の超過 ' + render(Math.max(0,result.equipped(id)-limit)) : '')];
       })
     ];
   }
